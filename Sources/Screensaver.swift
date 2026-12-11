@@ -327,7 +327,6 @@ final class AuroraClockOverlayView: NSView {
     private let timeLabel = NSTextField(labelWithString: "")
     private let festivePill = NSView()
     private let festiveLabel = NSTextField(labelWithString: "")
-    private let subLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "移动鼠标或按任意键返回桌面 · SnowTale")
     private let clockShadow: NSShadow = {
         let s = NSShadow()
@@ -389,16 +388,13 @@ final class AuroraClockOverlayView: NSView {
             festiveLabel.bottomAnchor.constraint(equalTo: festivePill.bottomAnchor, constant: -6),
         ])
 
-        subLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
-        subLabel.alignment = .center
-        subLabel.translatesAutoresizingMaskIntoConstraints = false
 
         hintLabel.font = .systemFont(ofSize: 12, weight: .regular)
         hintLabel.textColor = NSColor(calibratedWhite: 1.0, alpha: 0.46)
         hintLabel.alignment = .center
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let topStack = NSStackView(views: [dateLabel, timeLabel, festivePill, subLabel])
+        let topStack = NSStackView(views: [dateLabel, timeLabel, festivePill])
         topStack.orientation = .vertical
         topStack.alignment = .centerX
         topStack.spacing = -4
@@ -463,12 +459,6 @@ final class AuroraClockOverlayView: NSView {
             .font: festiveLabel.font as Any,
             .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.93, blue: 0.74, alpha: 0.96),
             .kern: 0.4,
-        ])
-        let musicText = HolidayPlayer.shared.isPlaying ? "♫  \(HolidayPlayer.shared.currentTrack.title)" : ""
-        subLabel.attributedStringValue = NSAttributedString(string: musicText, attributes: [
-            .font: subLabel.font as Any,
-            .foregroundColor: NSColor(calibratedRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.90),
-            .shadow: clockShadow,
         ])
     }
 }

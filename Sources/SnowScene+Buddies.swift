@@ -1441,7 +1441,7 @@ extension SnowScene {
                     b.dir = hitLeft ? 1 : -1
                 }
                 let phaseShift = CGFloat(b.kind.rawValue) * 1.4
-                let danceMul: CGFloat = HolidayPlayer.shared.isPlaying ? 1.45 : (rushingToGift ? 1.55 : 1.0)
+                let danceMul: CGFloat = rushingToGift ? 1.55 : 1.0
                 let hopFreq: CGFloat = rushingToGift ? 16.5 : 10.5
                 b.body.position.y = abs(sin(t * hopFreq + phaseShift)) * 3.0 * danceMul
                 b.body.zRotation = sin(t * hopFreq + phaseShift) * 0.05 * danceMul

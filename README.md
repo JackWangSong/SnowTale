@@ -37,7 +37,7 @@
   - 顶部桌面与窗口顶边可悬挂 4 种配色的呼吸闪烁圣诞彩灯串。
   - Dock 两侧 / 屏幕底部可摆放会随礼物越挂越多而长大的圣诞树，挂满后华丽抖落礼盒。
   - 高空飞过的圣诞老人与 4 只驯鹿雪橇伴随钟琴与雪橇金铃和弦音效，沿途抛撒圣诞礼物。
-  - 内置**圣诞八音盒**（5 首正版 CC-BY 4.0 原声圣诞曲目，支持导入本地 MP3 / M4A / WAV）与**温馨圣诞木屋实景屏保**。
+  - 内置**温馨圣诞木屋实景屏保**。
 
 ---
 
@@ -79,7 +79,7 @@ zsh build.sh
 
 运行后屏幕右上角菜单栏会出现常驻雪花图标 **`❄︎`**：
 
-- **点击 `❄︎` 图标**：打开不抢前台焦点的悬浮控制面板（可随时调节天气、雪球、铲雪车、彩灯、圣诞树、桌面伙伴、音乐与屏保，点击面板外任意位置或再按 `Esc` 收起）。
+- **点击 `❄︎` 图标**：打开不抢前台焦点的悬浮控制面板（可随时调节天气、雪球、铲雪车、彩灯、圣诞树、桌面伙伴与屏保，点击面板外任意位置或再按 `Esc` 收起）。
 - **开机自启**：面板底部一键开关，通过用户级 LaunchAgent 实现免签名稳定开机自启。
 - **全屏避让 / 省电模式**：支持自动检测全屏视频隐藏覆盖层，也可开启省电模式降低帧率。
 - **完全离线、零隐私采集**：整套应用无任何联网请求或遥测代码。
@@ -93,7 +93,7 @@ zsh build.sh
 ├── Sources/
 │   ├── main.swift               # 单实例进程锁与 App 入口
 │   ├── ConfigAndStats.swift     # 全局可调参数、统计数据、零权限 Dock 轨迹追踪
-│   ├── Audio.swift              # 铃声合成器与内置/本地圣诞八音盒播放器
+│   ├── Audio.swift              # 雪橇铃声合成器
 │   ├── SnowPhysics.swift        # 雪花/雪球/雪堆高度图与程序化纹理生成
 │   ├── SnowScene.swift          # 核心 SpriteKit 物理循环、窗口与 Dock 碰撞、雪球/雪人逻辑
 │   ├── SnowScene+Festive.swift  # 彩灯串、流星、圣诞树、4 款铲雪车、圣诞老人与驯鹿雪橇
@@ -103,8 +103,7 @@ zsh build.sh
 │   └── AppDelegate.swift        # 菜单栏控制中心、UI 状态同步与开机自启管理
 ├── assets/
 │   ├── AppIcon.icns             # 应用图标
-│   ├── screensaver_bg.jpg       # 圣诞木屋屏保背景摄影图
-│   └── music/                   # 5 首 CC-BY 4.0 内置圣诞原声 MP3
+│   └── screensaver_bg.jpg       # 圣诞木屋屏保背景摄影图
 ├── bin/cli.js                   # Node CLI 启动与缓存编译入口
 ├── build.sh                     # 源码快速编译运行脚本
 ├── make-app.sh                  # Universal (arm64 + x86_64, macOS 13.0+) .app 构建脚本
@@ -120,7 +119,6 @@ zsh build.sh
 
 - 本项目基于 [MIT License](LICENSE) 开源。
 - 桌面飘雪创意与基础物理灵感源自开源项目 [yike-shi/WINTER_IS_COMING](https://github.com/yike-shi/WINTER_IS_COMING)。
-- 内置 5 首圣诞原声曲目（*We Wish You a Merry Christmas*、*Jingle Bells*、*Deck the Halls B*、*Silent Night*、*Dance of the Sugar Plum Fairies*）由 **Kevin MacLeod** ([incompetech.com](https://incompetech.com/)) 创作，基于 **Creative Commons: By Attribution 4.0 (CC BY 4.0)** 许可免费使用。
 
 ## ☕ 打赏
 

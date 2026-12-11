@@ -49,7 +49,6 @@ extension SnowScene {
         guard Cfg.garlandsEnabled else { return }
         let freq = 1.2 + Cfg.garlandTwinkle * 7.8
         let amp = 0.22 + Cfg.garlandTwinkle * 0.65
-        let musicBoost: CGFloat = HolidayPlayer.shared.isPlaying ? 1.45 : 1.0
 
         let m = NSEvent.mouseLocation
         let mdx = m.x - lastGarlandMouse.x
@@ -89,7 +88,7 @@ extension SnowScene {
                     }
                 }
             }
-            let s = 0.5 + 0.5 * sin(t * freq * musicBoost + b.phase)
+            let s = 0.5 + 0.5 * sin(t * freq + b.phase)
             let glowA = max(0.18, min(1.0, (1.0 - amp) + amp * s + b.touchBoost * 0.65))
             b.sprite.alpha = glowA
             b.sprite.setScale(0.85 + 0.28 * s + b.touchBoost * 0.55)
