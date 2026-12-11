@@ -14,6 +14,8 @@ import SpriteKit
     var idleTimer: Timer?
     let auroraSaver = AuroraScreensaverController()
     var hiddenForFullscreen = false
+    /// 「可以重新显示」条件首次成立的时间；需持续稳定一段时间才真正显示，避免切换过渡期闪烁
+    private var showPendingSince: CFTimeInterval?
     var stopRequested = false
     var pauseGeneration = 0
     private var lastStatusClickT: TimeInterval = 0
@@ -32,14 +34,6 @@ import SpriteKit
     private var dockToggle: StripTogglePill?
     private var plowToggle: StripTogglePill?
     private var ballsToggle: StripTogglePill?
-
-    private var trackTitleLabel: NSTextField?
-    private var trackSubLabel: NSTextField?
-    private var trackListStack: NSStackView?
-    private var trackRowViews: [PillButton] = []
-    private var playPausePill: PillButton?
-    private var shufflePill: PillButton?
-    private var volumeSlider: FestiveSliderView?
 
     private var snowfallSlider: FestiveSliderView?
     private var snowfallBadge: NSTextField?
@@ -164,7 +158,7 @@ import SpriteKit
         window.ignoresMouseEvents = true
         window.sharingType = .none
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        applyFullscreenCollectionBehavior()
 
         let view = OverlaySKView(frame: NSRect(origin: .zero, size: screen.frame.size))
         view.allowsTransparency = true
@@ -183,11 +177,8 @@ import SpriteKit
         window.setFrame(screen.frame, display: true)
         window.orderFrontRegardless()
 
-        HolidayPlayer.shared.onStateChange = { [weak self] in
-            if self?.settingsShown == true { self?.refreshMusicUI() }
-        }
-
         setupStatusItem()
+        startFullscreenMonitor()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
@@ -200,6 +191,8 @@ import SpriteKit
         }
         ws.addObserver(self, selector: #selector(spaceChanged),
                        name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(frontAppChanged),
+                       name: NSWorkspace.didActivateApplicationNotification, object: nil)
         idleTimer = Timer.scheduledTimer(timeInterval: 5.0, target: self, selector: #selector(checkIdleScreensaver), userInfo: nil, repeats: true)
     }
 
@@ -220,6 +213,13 @@ import SpriteKit
     @objc func spaceChanged() {
         scene.noteSpaceChange()
         scene.dockAcc = 1.0
+        if Cfg.hideInFullscreen && !stopRequested {
+            // 隐藏模式下覆盖层只属于当前桌面：三指滑动时随旧桌面一起滑走，新桌面在滑动过程中没有雪；
+            // 到达后先收起，由轮询在条件稳定 0.8s 后把它淡入到新桌面（或继续保持隐藏）
+            hideOverlay()
+            showPendingSince = CACurrentMediaTime()
+            return
+        }
         guard !scene.isPaused, !stopRequested, !hiddenForFullscreen else { return }
         window.orderFrontRegardless()
         (window.contentView as? SKView)?.isPaused = false
@@ -236,44 +236,114 @@ import SpriteKit
         refreshStatusTitle()
     }
 
-    func handleFullscreenState(_ isFullscreen: Bool) {
-        if !Cfg.showOverFullscreen && isFullscreen && !stopRequested {
-            guard !hiddenForFullscreen else { return }
-            hiddenForFullscreen = true
-            (window.contentView as? SKView)?.isPaused = true
-            window.orderOut(nil)
-            startFullscreenMonitor()
-            refreshStatusTitle()
-            if settingsShown { refreshSettingsView() }
-        } else if (!isFullscreen || Cfg.showOverFullscreen) && hiddenForFullscreen {
+    /// 开启「全屏/大窗口时隐藏」：覆盖层不加入所有桌面，也不进入全屏应用空间，只跟随当前桌面
+    /// （切换桌面时由 spaceChanged 收起再淡入），滑动过程中目标桌面上不会出现雪；
+    /// 关闭时恢复为所有桌面 + 全屏辅助窗口，允许在任何地方下雪。
+    func applyFullscreenCollectionBehavior() {
+        window.collectionBehavior = Cfg.hideInFullscreen
+            ? [.stationary, .ignoresCycle]
+            : [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+    }
+
+    /// 把覆盖层显示在「当前」桌面上。
+    /// 未加入所有桌面的窗口即使 orderOut 过，再次 orderFront 仍会回到它原来所属的桌面（看不见）；
+    /// 因此先临时加入所有桌面再前置，下一轮 runloop 恢复归属，窗口就会留在当前活动桌面。
+    func orderOverlayFrontOnActiveSpace() {
+        guard Cfg.hideInFullscreen else {
+            window.orderFrontRegardless()
+            return
+        }
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        window.orderFrontRegardless()
+        DispatchQueue.main.async { [weak self] in
+            self?.applyFullscreenCollectionBehavior()
+        }
+    }
+
+    /// 收起覆盖层并暂停渲染（幂等）
+    func hideOverlay() {
+        guard !hiddenForFullscreen else { return }
+        hiddenForFullscreen = true
+        (window.contentView as? SKView)?.isPaused = true
+        window.orderOut(nil)
+        refreshStatusTitle()
+        if settingsShown { refreshSettingsView() }
+    }
+
+    /// 切换前台应用时立即重算，不等轮询，尽快收起
+    @objc func frontAppChanged() {
+        handleFullscreenState(hiddenForFullscreen ? detectFullscreenWindow() : scene.hasFullscreenApp)
+    }
+
+    /// 根据「原生全屏」或「前台大窗口」决定是否收起覆盖层；重复调用是幂等的。
+    /// 收起立即执行；重新显示需条件稳定 0.8s（immediate 为 true 时跳过，用于用户手动关闭开关）。
+    func handleFullscreenState(_ isFullscreen: Bool, immediate: Bool = false) {
+        let shouldHide = Cfg.hideInFullscreen && !stopRequested
+            && (isFullscreen || frontmostAppHasLargeWindow())
+        if shouldHide {
+            showPendingSince = nil
+            hideOverlay()
+        } else if hiddenForFullscreen {
+            // 切换空间/应用的过渡期里前台应用与窗口列表会短暂不一致，稳定后再显示，避免「闪一下」
+            if !immediate && Cfg.hideInFullscreen && !stopRequested {
+                let now = CACurrentMediaTime()
+                guard let since = showPendingSince else { showPendingSince = now; return }
+                guard now - since >= 0.8 else { return }
+            }
+            showPendingSince = nil
             hiddenForFullscreen = false
-            stopFullscreenMonitor()
             if !stopRequested {
                 scene.isPaused = false
                 (window.contentView as? SKView)?.isPaused = false
-                window.orderFrontRegardless()
+                window.alphaValue = 0
+                orderOverlayFrontOnActiveSpace()
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.35
+                    window.animator().alphaValue = 1
+                }
             }
             refreshStatusTitle()
             if settingsShown { refreshSettingsView() }
         }
     }
 
+    /// 常驻轮询（0.25s）：可见时捕捉「切到大窗口应用」，隐藏时（场景已暂停）自行检测何时恢复。
     func startFullscreenMonitor() {
         fullscreenTimer?.invalidate()
-        fullscreenTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        fullscreenTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                let fs = self.detectFullscreenWindow()
-                if !fs || Cfg.showOverFullscreen {
-                    self.handleFullscreenState(fs)
-                }
+                guard let self = self, Cfg.hideInFullscreen || self.hiddenForFullscreen else { return }
+                let fs = self.hiddenForFullscreen ? self.detectFullscreenWindow() : self.scene.hasFullscreenApp
+                self.handleFullscreenState(fs)
             }
         }
     }
 
-    func stopFullscreenMonitor() {
-        fullscreenTimer?.invalidate()
-        fullscreenTimer = nil
+    /// 前台应用（非本程序）在主屏上有窗口覆盖可用区域（扣除菜单栏与 Dock）≥ 75% 时，视为「大窗口」。
+    func frontmostAppHasLargeWindow() -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != getpid(), app.activationPolicy == .regular,
+              let screen = NSScreen.screens.first else { return false }
+        // NSScreen 坐标原点在左下，CGWindow 坐标原点在左上，需翻转 y 轴
+        let vf = screen.visibleFrame
+        let usable = CGRect(x: vf.minX, y: screen.frame.maxY - vf.maxY, width: vf.width, height: vf.height)
+        guard usable.width > 0, usable.height > 0,
+              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let pid = app.processIdentifier
+        for w in info {
+            guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  ((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) >= 0.05,
+                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                  let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            let overlap = b.intersection(usable)
+            if !overlap.isNull && overlap.width * overlap.height >= usable.width * usable.height * 0.75 {
+                return true
+            }
+        }
+        return false
     }
 
     func detectFullscreenWindow() -> Bool {
@@ -674,7 +744,7 @@ import SpriteKit
         root.addArrangedSubview(pairGrid)
         pairGrid.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -26).isActive = true
 
-        // 3. 双栏主体（左 248pt：圣诞八音盒 + 圣诞派对伙伴；右 253pt：天气微调 + 铲雪车 + 彩灯全屏）
+        // 3. 双栏主体（左 248pt：圣诞派对伙伴；右 253pt：天气微调 + 铲雪车 + 彩灯全屏）
         let columns = NSStackView()
         columns.orientation = .horizontal
         columns.alignment = .top
@@ -689,120 +759,7 @@ import SpriteKit
         leftCol.translatesAutoresizingMaskIntoConstraints = false
         leftCol.widthAnchor.constraint(equalToConstant: 248).isActive = true
 
-        // 3A. 圣诞八音盒卡片（正版 CC-BY 圣诞音乐 + 鸣谢 + 本地导入）
-        let musicCard = CardView()
-        let musicStack = NSStackView()
-        musicStack.orientation = .vertical
-        musicStack.alignment = .leading
-        musicStack.spacing = 7
-        musicStack.edgeInsets = NSEdgeInsets(top: 9, left: 10, bottom: 9, right: 10)
-        musicStack.translatesAutoresizingMaskIntoConstraints = false
-        musicCard.addSubview(musicStack)
-        NSLayoutConstraint.activate([
-            musicStack.topAnchor.constraint(equalTo: musicCard.topAnchor),
-            musicStack.bottomAnchor.constraint(equalTo: musicCard.bottomAnchor),
-            musicStack.leadingAnchor.constraint(equalTo: musicCard.leadingAnchor),
-            musicStack.trailingAnchor.constraint(equalTo: musicCard.trailingAnchor),
-        ])
-
-        let mHeader = NSStackView()
-        mHeader.orientation = .horizontal
-        mHeader.alignment = .centerY
-        mHeader.spacing = 5
-        let mTag = makeLabel("🎵 圣诞八音盒", size: 11, weight: .bold, color: PanelTheme.accentGold)
-        let creditsBtn = PillButton(title: "鸣谢", size: 9.5, weight: .medium,
-                                    bg: NSColor(calibratedWhite: 1, alpha: 0.06),
-                                    radius: 8, height: 19)
-        creditsBtn.onTap = { [weak self] in self?.showMusicCredits() }
-        let addBtn = PillButton(title: "+ 本地", size: 9.5, weight: .semibold,
-                                bg: PanelTheme.accentMint.withAlphaComponent(0.24),
-                                radius: 8, height: 19)
-        addBtn.onTap = { [weak self] in self?.importLocalMusic() }
-        let mSp = NSView()
-        mSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        mHeader.addArrangedSubview(mTag)
-        mHeader.addArrangedSubview(mSp)
-        mHeader.addArrangedSubview(creditsBtn)
-        mHeader.addArrangedSubview(addBtn)
-        musicStack.addArrangedSubview(mHeader)
-        mHeader.widthAnchor.constraint(equalTo: musicStack.widthAnchor, constant: -20).isActive = true
-
-        let tTitle = makeLabel("", size: 12, weight: .bold)
-        let tSub = makeLabel("", size: 9.5, color: PanelTheme.subText)
-        trackTitleLabel = tTitle
-        trackSubLabel = tSub
-        let tBox = NSStackView(views: [tTitle, tSub])
-        tBox.orientation = .vertical
-        tBox.alignment = .leading
-        tBox.spacing = 1
-        musicStack.addArrangedSubview(tBox)
-        tTitle.widthAnchor.constraint(equalTo: musicStack.widthAnchor, constant: -20).isActive = true
-
-        let listStack = NSStackView()
-        listStack.orientation = .vertical
-        listStack.alignment = .leading
-        listStack.spacing = 3.5
-        listStack.translatesAutoresizingMaskIntoConstraints = false
-        trackListStack = listStack
-        musicStack.addArrangedSubview(listStack)
-        listStack.widthAnchor.constraint(equalTo: musicStack.widthAnchor, constant: -20).isActive = true
-        rebuildTrackList()
-
-        let controlsRow = NSStackView()
-        controlsRow.orientation = .horizontal
-        controlsRow.alignment = .centerY
-        controlsRow.spacing = 7
-        let prevBtn = PillButton(title: "⏮", size: 10.5, weight: .bold, radius: 12, height: 24)
-        prevBtn.onTap = { HolidayPlayer.shared.prevTrack() }
-        let playBtn = PillButton(title: "▶", size: 11.5, weight: .bold,
-                                 textColor: NSColor(calibratedWhite: 0.08, alpha: 1.0),
-                                 bg: PanelTheme.accentGold,
-                                 activeBg: PanelTheme.accentMint,
-                                 radius: 14, height: 28)
-        playBtn.onTap = { HolidayPlayer.shared.togglePlay() }
-        playPausePill = playBtn
-        let nextBtn = PillButton(title: "⏭", size: 10.5, weight: .bold, radius: 12, height: 24)
-        nextBtn.onTap = { HolidayPlayer.shared.nextTrack() }
-        let shufBtn = PillButton(title: "🔀", size: 10.5, weight: .medium,
-                                 activeBg: PanelTheme.accentMint.withAlphaComponent(0.35),
-                                 radius: 12, height: 24)
-        shufBtn.onTap = { [weak self] in self?.toggleShuffle() }
-        shufflePill = shufBtn
-        let cSpL = NSView()
-        cSpL.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let cSpR = NSView()
-        cSpR.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        controlsRow.addArrangedSubview(cSpL)
-        controlsRow.addArrangedSubview(prevBtn)
-        controlsRow.addArrangedSubview(playBtn)
-        controlsRow.addArrangedSubview(nextBtn)
-        controlsRow.addArrangedSubview(shufBtn)
-        controlsRow.addArrangedSubview(cSpR)
-        musicStack.addArrangedSubview(controlsRow)
-        controlsRow.widthAnchor.constraint(equalTo: musicStack.widthAnchor, constant: -20).isActive = true
-
-        let volRow = NSStackView()
-        volRow.orientation = .horizontal
-        volRow.alignment = .centerY
-        volRow.spacing = 6
-        let volLo = makeLabel("🔈", size: 10, color: PanelTheme.subText)
-        let volS = FestiveSliderView(min: 0, max: 1, value: Double(HolidayPlayer.shared.volume),
-                                     symbol: "music.note",
-                                     colors: [PanelTheme.accentAmber, PanelTheme.accentGold],
-                                     iconTint: NSColor(calibratedRed: 0.25, green: 0.16, blue: 0.04, alpha: 1))
-        volS.onChange = { v in HolidayPlayer.shared.volume = Float(v) }
-        volumeSlider = volS
-        let volHi = makeLabel("🔊", size: 10, color: PanelTheme.subText)
-        volRow.addArrangedSubview(volLo)
-        volRow.addArrangedSubview(volS)
-        volRow.addArrangedSubview(volHi)
-        musicStack.addArrangedSubview(volRow)
-        volRow.widthAnchor.constraint(equalTo: musicStack.widthAnchor, constant: -20).isActive = true
-
-        leftCol.addArrangedSubview(musicCard)
-        musicCard.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
-
-        // 3B. 圣诞伙伴与场景装饰卡片（驯鹿 + 圣诞老人驾车 + 圣诞树 + 6 位桌面宠伙伴）
+        // 3A. 圣诞伙伴与场景装饰卡片（驯鹿 + 圣诞老人驾车 + 圣诞树 + 6 位桌面宠伙伴）
         let partyCard = CardView()
         let partyStack = NSStackView()
         partyStack.orientation = .vertical
@@ -1234,16 +1191,16 @@ import SpriteKit
         fsRow.orientation = .horizontal
         fsRow.alignment = .centerY
         fsRow.spacing = 6
-        let fsT1 = makeLabel("🎬 全屏上方下雪", size: 10.5, weight: .semibold)
-        let fsT2 = makeLabel("关掉看视频更省电", size: 8.5, color: PanelTheme.subText)
+        let fsT1 = makeLabel("🙈 全屏或大窗口时隐藏", size: 10.5, weight: .semibold)
+        let fsT2 = makeLabel("前台窗口铺满屏幕时自动收起", size: 8.5, color: PanelTheme.subText)
         let fsTextCol = NSStackView(views: [fsT1, fsT2])
         fsTextCol.orientation = .vertical
         fsTextCol.alignment = .leading
         fsTextCol.spacing = 0.5
         let fsSw = ToggleSwitchView()
         fsSw.onTint = PanelTheme.accentCyan
-        fsSw.isOn = Cfg.showOverFullscreen
-        fsSw.onTap = { [weak self] in self?.toggleShowOverFullscreen() }
+        fsSw.isOn = Cfg.hideInFullscreen
+        fsSw.onTap = { [weak self] in self?.toggleHideInFullscreen() }
         fullscreenSwitch = fsSw
         let fsSp = NSView()
         fsSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1424,7 +1381,7 @@ import SpriteKit
         buddySwitch?.isOn = Cfg.dockBuddyEnabled
         refreshBuddyUI()
         dockDropSwitch?.isOn = Cfg.dockHoverDropSnow
-        fullscreenSwitch?.isOn = Cfg.showOverFullscreen
+        fullscreenSwitch?.isOn = Cfg.hideInFullscreen
 
         let trusted = scene.dockTracker.refreshTrust()
         let needDockAX = (Cfg.snowOnDock || Cfg.christmasTreesEnabled || Cfg.dockBuddyEnabled)
@@ -1444,54 +1401,7 @@ import SpriteKit
         loginPill?.isSelectedState = loginEnabled()
         saverIdlePill?.setTitle(idleLabel(Cfg.screensaverIdleSeconds))
         saverIdlePill?.isSelectedState = Cfg.screensaverIdleSeconds > 0
-        refreshMusicUI()
         refreshStatsLabels()
-    }
-
-    func rebuildTrackList() {
-        guard let stack = trackListStack else { return }
-        for v in stack.arrangedSubviews {
-            stack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-        trackRowViews.removeAll()
-        let tracks = HolidayPlayer.shared.tracks
-        // 最多展示 5 首（优先展示当前播放附近），紧凑排列
-        let start = max(0, min(HolidayPlayer.shared.currentIndex - 2, max(0, tracks.count - 5)))
-        let end = min(tracks.count, start + 5)
-        for idx in start..<end {
-            let t = tracks[idx]
-            let row = PillButton(title: "\(idx + 1). \(t.title)", size: 10.5, weight: .medium,
-                                 bg: NSColor(calibratedWhite: 1, alpha: 0.04),
-                                 activeBg: PanelTheme.accentCyan.withAlphaComponent(0.24),
-                                 showDot: true, radius: 7, height: 22)
-            row.onTap = { HolidayPlayer.shared.playTrack(at: idx) }
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            trackRowViews.append(row)
-        }
-    }
-
-    func refreshMusicUI() {
-        let p = HolidayPlayer.shared
-        let track = p.currentTrack
-        trackTitleLabel?.stringValue = track.title
-        trackSubLabel?.stringValue = p.isPlaying ? "正在播放 · \(track.subtitle)" : track.subtitle
-        playPausePill?.setTitle(p.isPlaying ? "⏸" : "▶")
-        playPausePill?.isSelectedState = p.isPlaying
-        shufflePill?.isSelectedState = p.isShuffle
-        volumeSlider?.doubleValue = Double(p.volume)
-        let start = max(0, min(p.currentIndex - 2, max(0, p.tracks.count - 5)))
-        if trackRowViews.count != min(5, p.tracks.count) {
-            rebuildTrackList()
-        }
-        for (offset, row) in trackRowViews.enumerated() {
-            let idx = start + offset
-            if p.tracks.indices.contains(idx) {
-                row.setTitle("\(idx + 1). \(p.tracks[idx].title)")
-                row.isSelectedState = (idx == p.currentIndex)
-            }
-        }
     }
 
     func refreshStatsLabels() {
@@ -1689,37 +1599,6 @@ import SpriteKit
         }
     }
 
-    func showMusicCredits() {
-        closeSettings()
-        let alert = NSAlert()
-        alert.messageText = "内置圣诞配乐与开源鸣谢"
-        alert.informativeText = HolidayPlayer.creditsText
-        alert.addButton(withTitle: "好的")
-        activateApp()
-        alert.runModal()
-    }
-
-    func toggleShuffle() {
-        HolidayPlayer.shared.isShuffle.toggle()
-        shufflePill?.isSelectedState = HolidayPlayer.shared.isShuffle
-    }
-
-    func importLocalMusic() {
-        closeSettings()
-        let panel = NSOpenPanel()
-        panel.title = "选择本地圣诞歌曲（MP3 / M4A / WAV）"
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.mp3, .mpeg4Audio, .wav, .aiff, .audio]
-        activateApp()
-        panel.begin { res in
-            if res == .OK && !panel.urls.isEmpty {
-                HolidayPlayer.shared.addLocalFiles(panel.urls)
-            }
-        }
-    }
-
     func toggleGarlands() {
         Cfg.garlandsEnabled.toggle()
         garlandSwitch?.isOn = Cfg.garlandsEnabled
@@ -1787,10 +1666,12 @@ import SpriteKit
         for (i, pill) in deerIntervalPills.enumerated() { pill.isSelectedState = (i == idx) }
     }
 
-    func toggleShowOverFullscreen() {
-        Cfg.showOverFullscreen.toggle()
-        fullscreenSwitch?.isOn = Cfg.showOverFullscreen
-        handleFullscreenState(scene.hasFullscreenApp)
+    func toggleHideInFullscreen() {
+        Cfg.hideInFullscreen.toggle()
+        fullscreenSwitch?.isOn = Cfg.hideInFullscreen
+        applyFullscreenCollectionBehavior()
+        if window.isVisible { orderOverlayFrontOnActiveSpace() }
+        handleFullscreenState(scene.hasFullscreenApp, immediate: true)
     }
 
     func toggleSaveBattery() {
@@ -1844,12 +1725,13 @@ import SpriteKit
         } else {
             stopRequested = false
             hiddenForFullscreen = false
-            stopFullscreenMonitor()
+            showPendingSince = nil
+            window.alphaValue = 1
             scene.clearAll()
             scene.snowfallEnabled = true
             scene.isPaused = false
             (window.contentView as? SKView)?.isPaused = false
-            window.orderFrontRegardless()
+            orderOverlayFrontOnActiveSpace()
             refreshStatusTitle()
             refreshSettingsView()
         }

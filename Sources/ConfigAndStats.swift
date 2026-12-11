@@ -54,7 +54,10 @@ enum Cfg {
     static var christmasTreesEnabled = true  // Dock / 屏幕底部圣诞树装饰开关
     static var christmasTreePlacement = 0    // 0 仅 Dock 两侧 / 1 仅屏幕底部 / 2 Dock + 底部
 
-    static var showOverFullscreen = true     // 在全屏应用上方下雪
+    /// 全屏应用时隐藏雪景（默认开启，选择会持久化保存，重启后保持）
+    static var hideInFullscreen = UserDefaults.standard.object(forKey: "wic_hide_in_fullscreen") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hideInFullscreen, forKey: "wic_hide_in_fullscreen") }
+    }
     static var saveBattery = false           // 省电模式（降帧并减少雪花数）
     static var screensaverIdleSeconds = 0    // 圣诞屏保空闲自动触发秒数（0=仅手动，30/60/180/300/600）
 
@@ -158,6 +161,12 @@ private let dynamicCoreDockGetOrientation: CoreDockGetOrientationFn? = {
 
     init() {
         isTrusted = AXIsProcessTrusted()
+    }
+
+    /// 读取系统「自动隐藏和显示程序坞」设置（com.apple.dock / autohide），无需辅助功能权限。
+    nonisolated static func isAutoHideEnabled() -> Bool {
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+        return CFPreferencesGetAppBooleanValue("autohide" as CFString, "com.apple.dock" as CFString, nil)
     }
 
     @discardableResult

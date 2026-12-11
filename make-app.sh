@@ -8,7 +8,7 @@ DEST="${1:-$HOME/Applications}"
 APP="$DEST/SnowTale.app"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Music"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 swiftc -O -target arm64-apple-macos13.0 -Xlinker -dead_strip Sources/*.swift -o "$APP/Contents/MacOS/WinterIsComing_arm64"
 swiftc -O -target x86_64-apple-macos13.0 -Xlinker -dead_strip Sources/*.swift -o "$APP/Contents/MacOS/WinterIsComing_x86_64"
@@ -18,9 +18,6 @@ lipo -create -output "$APP/Contents/MacOS/WinterIsComing" \
 rm -f "$APP/Contents/MacOS/WinterIsComing_arm64" "$APP/Contents/MacOS/WinterIsComing_x86_64"
 strip -x "$APP/Contents/MacOS/WinterIsComing"
 
-if [ -d "assets/music" ]; then
-    cp -f assets/music/*.mp3 "$APP/Contents/Resources/Music/"
-fi
 if [ -f "assets/AppIcon.icns" ]; then
     cp -f "assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi
