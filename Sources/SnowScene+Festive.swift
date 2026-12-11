@@ -35,7 +35,7 @@ extension SnowScene {
         guard Cfg.garlandsEnabled, size.width > 120 else { return }
 
         // 紧贴系统顶部状态栏（菜单栏）正下方分界线挂一条横跨桌面顶部的精致长彩灯（垂坠弧度稍大，柔和优雅）
-        let barBottomY = NSScreen.screens.first?.visibleFrame.maxY ?? (size.height - 28)
+        let barBottomY = hostScreen.map { $0.visibleFrame.maxY - $0.frame.minY } ?? (size.height - 28)
         let (barGarland, barBulbs) = makeWindowGarland(width: size.width + 20, sag: 18.0, swagTargetW: 148)
         barGarland.position = CGPoint(x: -10, y: barBottomY)
         barGarland.zPosition = 5.6
@@ -50,7 +50,7 @@ extension SnowScene {
         let freq = 1.2 + Cfg.garlandTwinkle * 7.8
         let amp = 0.22 + Cfg.garlandTwinkle * 0.65
 
-        let m = NSEvent.mouseLocation
+        let m = localMouse
         let mdx = m.x - lastGarlandMouse.x
         let mMoved = hypot(mdx, m.y - lastGarlandMouse.y) > 1.5
         lastGarlandMouse = m
@@ -107,7 +107,7 @@ extension SnowScene {
             wasMouseInDock = false
             return
         }
-        let m = NSEvent.mouseLocation
+        let m = localMouse
         // 光标进入 Dock 图标区（y 覆盖放大后上弹的图标高度，x 覆盖整个 Dock 宽度，排除正拖动雪球/伙伴/圣诞树）
         let inDock = (dragBall == nil && draggedBuddy == nil && draggedTree == nil)
             && m.y >= 0 && m.y <= dr.maxY + 18
@@ -365,7 +365,11 @@ extension SnowScene {
                 let usable = max(10, dr.width - inset * 2)
                 tr.targetX = dr.minX + inset + usable * tr.anchorFrac
                 tr.targetY = dr.maxY + Cfg.dockTopOffset - 1
-            } else if !tr.onDock {
+            } else if tr.onDock {
+                // 本屏暂时没有程序坞（被移到另一块屏、自动隐藏或全屏）：先落到屏幕底部，程序坞回来后再按 anchorFrac 回到 Dock 上
+                tr.targetY = 2
+                tr.targetX = max(36, min(size.width - 36, tr.node.position.x))
+            } else {
                 tr.targetY = 2
                 tr.targetX = max(36, min(size.width - 36, size.width * tr.anchorFrac))
             }
@@ -1459,6 +1463,7 @@ extension SnowScene {
             }
             dockIsEstimated = false
             computeOcclusion()
+            applyGroundVisibility()
             ground?.redraw()
             onDockStatusChange?()
         } else {

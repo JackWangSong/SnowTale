@@ -6,7 +6,7 @@ extension SnowScene {
 
     func setupBuddiesIfNeeded() {
         while Cfg.buddyCounts.count < BuddyKind.allCases.count { Cfg.buddyCounts.append(1) }
-        if !Cfg.dockBuddyEnabled {
+        if !Cfg.dockBuddyEnabled || !allowsBuddies {
             for b in buddies {
                 b.ladderNode?.removeFromParent()
                 b.parachuteNode?.removeFromParent()
@@ -973,7 +973,7 @@ extension SnowScene {
     func stepBuddies(_ dt: CGFloat) {
         guard Cfg.dockBuddyEnabled else { return }
         setupBuddiesIfNeeded()
-        let m = NSEvent.mouseLocation
+        let m = localMouse
 
         for b in buddies {
             if b.jellyWobbleT > 0 { b.jellyWobbleT = max(0, b.jellyWobbleT - dt) }

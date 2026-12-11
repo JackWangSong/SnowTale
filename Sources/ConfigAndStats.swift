@@ -58,6 +58,10 @@ enum Cfg {
     static var hideInFullscreen = UserDefaults.standard.object(forKey: "wic_hide_in_fullscreen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(hideInFullscreen, forKey: "wic_hide_in_fullscreen") }
     }
+    /// 多显示器时在哪些屏幕下雪：0 仅主屏（带菜单栏）/ 1 仅副屏 / 2 全部（选择持久化；默认仅主屏，更省性能）
+    static var snowScreens = UserDefaults.standard.object(forKey: "wic_snow_screens") as? Int ?? 0 {
+        didSet { UserDefaults.standard.set(snowScreens, forKey: "wic_snow_screens") }
+    }
     static var saveBattery = false           // 省电模式（降帧并减少雪花数）
     static var screensaverIdleSeconds = 0    // 圣诞屏保空闲自动触发秒数（0=仅手动，30/60/180/300/600）
 

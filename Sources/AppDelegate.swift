@@ -2,8 +2,11 @@ import Cocoa
 import SpriteKit
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: OverlayWindow!
-    var scene: SnowScene!
+    /// 每块显示器一个雪景覆盖层；overlays[0] 为主屏（带菜单栏的那块）
+    var overlays: [ScreenOverlay] = []
+    /// 主屏场景：程序坞授权、手动动作等只需一份的逻辑以它为准
+    var scene: SnowScene { overlays[0].scene }
+    var scenes: [SnowScene] { overlays.map { $0.scene } }
     var statusItem: NSStatusItem!
     var statusIconView: RotatingSnowflakeView?
     var settingsPanel: SettingsPanel?
@@ -13,9 +16,8 @@ import SpriteKit
     var fullscreenTimer: Timer?
     var idleTimer: Timer?
     let auroraSaver = AuroraScreensaverController()
-    var hiddenForFullscreen = false
-    /// 「可以重新显示」条件首次成立的时间；需持续稳定一段时间才真正显示，避免切换过渡期闪烁
-    private var showPendingSince: CFTimeInterval?
+    /// 所有屏幕都因全屏/大窗口收起时，菜单栏与面板显示「全屏省电中」
+    var hiddenForFullscreen: Bool { !overlays.isEmpty && overlays.allSatisfy { $0.hiddenForFullscreen } }
     var stopRequested = false
     var pauseGeneration = 0
     private var lastStatusClickT: TimeInterval = 0
@@ -55,6 +57,7 @@ import SpriteKit
     private let reindeerOptions: [Int] = [1, 5, 10, 30]
     private var treeSwitch: ToggleSwitchView?
     private var treePlacementPills: [PillButton] = []
+    private var snowScreenPills: [PillButton] = []
     private var buddySwitch: ToggleSwitchView?
     private var buddyHeaderLabel: NSTextField?
     private var buddyChips: [BuddyStepperChip] = []
@@ -147,35 +150,8 @@ import SpriteKit
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard let screen = NSScreen.screens.first else { return }
-        window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
-                               backing: .buffered, defer: false)
-        window.hidesOnDeactivate = false
-        window.becomesKeyOnlyIfNeeded = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.sharingType = .none
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
-        applyFullscreenCollectionBehavior()
-
-        let view = OverlaySKView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        view.allowsTransparency = true
-        view.preferredFramesPerSecond = targetFrameRate()
-        view.ignoresSiblingOrder = true
-        scene = SnowScene(size: screen.frame.size)
-        scene.scaleMode = .resizeFill
-        scene.onFullscreenChange = { [weak self] isFS in
-            self?.handleFullscreenState(isFS)
-        }
-        scene.onDockStatusChange = { [weak self] in
-            if self?.settingsShown == true { self?.refreshSettingsView() }
-        }
-        view.presentScene(scene)
-        window.contentView = view
-        window.setFrame(screen.frame, display: true)
-        window.orderFrontRegardless()
+        guard !NSScreen.screens.isEmpty else { return }
+        rebuildOverlays()
 
         setupStatusItem()
         startFullscreenMonitor()
@@ -210,190 +186,70 @@ import SpriteKit
         Stats.shared.flush()
     }
 
-    @objc func spaceChanged() {
-        scene.noteSpaceChange()
-        scene.dockAcc = 1.0
-        if Cfg.hideInFullscreen && !stopRequested {
-            // 隐藏模式下覆盖层只属于当前桌面：三指滑动时随旧桌面一起滑走，新桌面在滑动过程中没有雪；
-            // 到达后先收起，由轮询在条件稳定 0.8s 后把它淡入到新桌面（或继续保持隐藏）
-            hideOverlay()
-            showPendingSince = CACurrentMediaTime()
-            return
+    // MARK: - 多显示器覆盖层
+
+    /// 按「下雪屏幕」设置挑选要下雪的显示器；只有一块屏时始终是它
+    func targetScreens() -> [NSScreen] {
+        let all = NSScreen.screens
+        guard all.count > 1 else { return all }
+        switch Cfg.snowScreens {
+        case 1: return Array(all.dropFirst())
+        case 2: return all
+        default: return [all[0]]
         }
-        guard !scene.isPaused, !stopRequested, !hiddenForFullscreen else { return }
-        window.orderFrontRegardless()
-        (window.contentView as? SKView)?.isPaused = false
+    }
+
+    /// 为选中的每块显示器创建（或在设置 / 显示器变化后重建）雪景覆盖层；伙伴只放在第一个覆盖层
+    func rebuildOverlays() {
+        overlays.forEach { $0.close() }
+        overlays = targetScreens().enumerated().map { idx, screen in
+            let o = ScreenOverlay(screen: screen, isPrimary: idx == 0, frameRate: targetFrameRate())
+            o.isStopped = { [weak self] in self?.stopRequested ?? false }
+            o.onVisibilityChange = { [weak self] in
+                self?.refreshStatusTitle()
+                if self?.settingsShown == true { self?.refreshSettingsView() }
+            }
+            o.scene.onDockStatusChange = { [weak self] in
+                if self?.settingsShown == true { self?.refreshSettingsView() }
+            }
+            if stopRequested {
+                o.scene.snowfallEnabled = false
+                o.scene.isPaused = true
+                o.view?.isPaused = true
+                o.window.orderOut(nil)
+            }
+            return o
+        }
+    }
+
+    @objc func spaceChanged() {
+        overlays.forEach { $0.spaceChanged() }
         refreshStatusTitle()
     }
 
     @objc func suspendRendering() {
-        (window.contentView as? SKView)?.isPaused = true
+        overlays.forEach { $0.view?.isPaused = true }
     }
 
     @objc func resumeRendering() {
-        guard !scene.isPaused, !stopRequested, !hiddenForFullscreen else { return }
-        (window.contentView as? SKView)?.isPaused = false
+        guard !scene.isPaused, !stopRequested else { return }
+        for o in overlays where !o.hiddenForFullscreen { o.view?.isPaused = false }
         refreshStatusTitle()
-    }
-
-    /// 开启「全屏/大窗口时隐藏」：覆盖层不加入所有桌面，也不进入全屏应用空间，只跟随当前桌面
-    /// （切换桌面时由 spaceChanged 收起再淡入），滑动过程中目标桌面上不会出现雪；
-    /// 关闭时恢复为所有桌面 + 全屏辅助窗口，允许在任何地方下雪。
-    func applyFullscreenCollectionBehavior() {
-        window.collectionBehavior = Cfg.hideInFullscreen
-            ? [.stationary, .ignoresCycle]
-            : [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-    }
-
-    /// 把覆盖层显示在「当前」桌面上。
-    /// 未加入所有桌面的窗口即使 orderOut 过，再次 orderFront 仍会回到它原来所属的桌面（看不见）；
-    /// 因此先临时加入所有桌面再前置，下一轮 runloop 恢复归属，窗口就会留在当前活动桌面。
-    func orderOverlayFrontOnActiveSpace() {
-        guard Cfg.hideInFullscreen else {
-            window.orderFrontRegardless()
-            return
-        }
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        window.orderFrontRegardless()
-        DispatchQueue.main.async { [weak self] in
-            self?.applyFullscreenCollectionBehavior()
-        }
-    }
-
-    /// 收起覆盖层并暂停渲染（幂等）
-    func hideOverlay() {
-        guard !hiddenForFullscreen else { return }
-        hiddenForFullscreen = true
-        (window.contentView as? SKView)?.isPaused = true
-        window.orderOut(nil)
-        refreshStatusTitle()
-        if settingsShown { refreshSettingsView() }
     }
 
     /// 切换前台应用时立即重算，不等轮询，尽快收起
     @objc func frontAppChanged() {
-        handleFullscreenState(hiddenForFullscreen ? detectFullscreenWindow() : scene.hasFullscreenApp)
+        overlays.forEach { $0.tick() }
     }
 
-    /// 根据「原生全屏」或「前台大窗口」决定是否收起覆盖层；重复调用是幂等的。
-    /// 收起立即执行；重新显示需条件稳定 0.8s（immediate 为 true 时跳过，用于用户手动关闭开关）。
-    func handleFullscreenState(_ isFullscreen: Bool, immediate: Bool = false) {
-        let shouldHide = Cfg.hideInFullscreen && !stopRequested
-            && (isFullscreen || frontmostAppHasLargeWindow())
-        if shouldHide {
-            showPendingSince = nil
-            hideOverlay()
-        } else if hiddenForFullscreen {
-            // 切换空间/应用的过渡期里前台应用与窗口列表会短暂不一致，稳定后再显示，避免「闪一下」
-            if !immediate && Cfg.hideInFullscreen && !stopRequested {
-                let now = CACurrentMediaTime()
-                guard let since = showPendingSince else { showPendingSince = now; return }
-                guard now - since >= 0.8 else { return }
-            }
-            showPendingSince = nil
-            hiddenForFullscreen = false
-            if !stopRequested {
-                scene.isPaused = false
-                (window.contentView as? SKView)?.isPaused = false
-                window.alphaValue = 0
-                orderOverlayFrontOnActiveSpace()
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.35
-                    window.animator().alphaValue = 1
-                }
-            }
-            refreshStatusTitle()
-            if settingsShown { refreshSettingsView() }
-        }
-    }
-
-    /// 常驻轮询（0.25s）：可见时捕捉「切到大窗口应用」，隐藏时（场景已暂停）自行检测何时恢复。
+    /// 常驻轮询（0.25s）：每块屏独立判断全屏/大窗口并收起或淡入
     func startFullscreenMonitor() {
         fullscreenTimer?.invalidate()
         fullscreenTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self, Cfg.hideInFullscreen || self.hiddenForFullscreen else { return }
-                let fs = self.hiddenForFullscreen ? self.detectFullscreenWindow() : self.scene.hasFullscreenApp
-                self.handleFullscreenState(fs)
+                self?.overlays.forEach { $0.tick() }
             }
         }
-    }
-
-    /// 前台应用（非本程序）在主屏上有窗口覆盖可用区域（扣除菜单栏与 Dock）≥ 75% 时，视为「大窗口」。
-    func frontmostAppHasLargeWindow() -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != getpid(), app.activationPolicy == .regular,
-              let screen = NSScreen.screens.first else { return false }
-        // NSScreen 坐标原点在左下，CGWindow 坐标原点在左上，需翻转 y 轴
-        let vf = screen.visibleFrame
-        let usable = CGRect(x: vf.minX, y: screen.frame.maxY - vf.maxY, width: vf.width, height: vf.height)
-        guard usable.width > 0, usable.height > 0,
-              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        let pid = app.processIdentifier
-        for w in info {
-            guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                  (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  ((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) >= 0.05,
-                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
-                  let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
-            let overlap = b.intersection(usable)
-            if !overlap.isNull && overlap.width * overlap.height >= usable.width * usable.height * 0.75 {
-                return true
-            }
-        }
-        return false
-    }
-
-    func detectFullscreenWindow() -> Bool {
-        let myDisplay = CGDisplayBounds(CGMainDisplayID())
-        let myPID = getpid()
-        let autoHideDock = DockTracker.isAutoHideEnabled()
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        var menuBarVisible = false
-        var dockWindowOnScreen = false
-        for w in info {
-            guard let layerN = w[kCGWindowLayer as String] as? NSNumber,
-                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
-                  let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
-            let onscreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? true
-            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
-            let layer = layerN.intValue
-            if onscreen && layer == 24 && alpha >= 0.5 && owner == "Window Server" && b.intersects(myDisplay) && b.minY <= myDisplay.minY + 2 {
-                menuBarVisible = true
-            } else if onscreen && layer == 20 && (owner == "Dock" || owner == "程序坞") && b.intersects(myDisplay) {
-                dockWindowOnScreen = true
-            }
-        }
-        let notchSafeTop = max(56.0, myDisplay.height * 0.055)
-        for w in info {
-            guard let layerN = w[kCGWindowLayer as String] as? NSNumber, layerN.intValue == 0,
-                  let pidN = w[kCGWindowOwnerPID as String] as? NSNumber, pidN.int32Value != myPID,
-                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
-                  let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
-            if let onscreen = w[kCGWindowIsOnscreen as String] as? Bool, !onscreen { continue }
-            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            if alpha < 0.05 { continue }
-            let reachesBottom = b.maxY >= myDisplay.maxY - 2.0
-            let reachesTop = (b.minY - myDisplay.minY) <= notchSafeTop
-            let isNativeFS = b.intersects(myDisplay) && b.width >= myDisplay.width * 0.99 && reachesBottom && reachesTop
-                && (b.height >= myDisplay.height * 0.99 || !autoHideDock || !dockWindowOnScreen || !menuBarVisible)
-            if isNativeFS {
-                let app = NSRunningApplication(processIdentifier: pidN.int32Value)
-                let bid = app?.bundleIdentifier ?? ""
-                let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
-                let isDesktopShell = ((bid == "com.apple.finder" || owner == "Finder" || owner == "访达") && menuBarVisible && dockWindowOnScreen)
-                    || bid == "com.apple.dock" || bid.contains("wallpaper") || bid == "com.apple.WindowManager"
-                    || bid == "com.apple.screencaptureui" || bid.lowercased().contains("quicklook")
-                    || owner == "Dock" || owner == "程序坞" || owner == "Wallpaper"
-                if !isDesktopShell && (app?.activationPolicy == .regular || app == nil) { return true }
-            }
-        }
-        return false
     }
 
     // MARK: - 菜单栏图标与设置面板
@@ -524,7 +380,7 @@ import SpriteKit
             self.closeSettings()
         }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseDown) { [weak self] event in
-            if let self = self, self.settingsShown, let w = event.window, w === self.window {
+            if let self = self, self.settingsShown, let w = event.window, self.overlays.contains(where: { $0.window === w }) {
                 self.closeSettings()
             }
             return event
@@ -611,6 +467,25 @@ import SpriteKit
             row.trailingAnchor.constraint(equalTo: chip.trailingAnchor),
         ])
         return (chip, num)
+    }
+
+    /// 创建一张卡片及其内部纵向排列容器（四周留白与现有卡片一致）
+    private func makeCardStack(spacing: CGFloat) -> (CardView, NSStackView) {
+        let card = CardView()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = spacing
+        stack.edgeInsets = NSEdgeInsets(top: 9, left: 10, bottom: 9, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        ])
+        return (card, stack)
     }
 
     func buildSettingsView() -> NSView {
@@ -744,7 +619,7 @@ import SpriteKit
         root.addArrangedSubview(pairGrid)
         pairGrid.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -26).isActive = true
 
-        // 3. 双栏主体（左 248pt：圣诞派对伙伴；右 253pt：天气微调 + 铲雪车 + 彩灯全屏）
+        // 3. 双栏主体（左 248pt：圣诞伙伴 + 顶部彩灯 + 显示与屏幕；右 253pt：天气微调 + 铲雪车）
         let columns = NSStackView()
         columns.orientation = .horizontal
         columns.alignment = .top
@@ -952,7 +827,7 @@ import SpriteKit
         leftCol.addArrangedSubview(partyCard)
         partyCard.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
-        // --- 右栏 (253pt)：天气微调 + 铲雪车样式速度 + 顶部彩灯/全屏 ---
+        // --- 右栏 (253pt)：天气微调 + 铲雪车样式速度 ---
         let rightCol = NSStackView()
         rightCol.orientation = .vertical
         rightCol.alignment = .leading
@@ -1119,7 +994,7 @@ import SpriteKit
         rightCol.addArrangedSubview(plowCard)
         plowCard.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
 
-        // 顶部彩灯 + 全屏设置卡片
+        // 顶部彩灯卡片（放在左栏，平衡左右栏高度）
         let garlandCard = CardView()
         let garlandStack = NSStackView()
         garlandStack.orientation = .vertical
@@ -1187,12 +1062,20 @@ import SpriteKit
         garlandStack.addArrangedSubview(twRow)
         twRow.widthAnchor.constraint(equalTo: garlandStack.widthAnchor, constant: -20).isActive = true
 
+        leftCol.addArrangedSubview(garlandCard)
+        garlandCard.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
+
+        // 显示与屏幕卡片：全屏/大窗口隐藏 + 下雪屏幕 + Dock 放大震落
+        let (displayCard, displayStack) = makeCardStack(spacing: 6.5)
+        let dTitle = makeLabel("🖥 显示与屏幕", size: 11, weight: .bold, color: PanelTheme.accentGold)
+        displayStack.addArrangedSubview(dTitle)
+
         let fsRow = NSStackView()
         fsRow.orientation = .horizontal
         fsRow.alignment = .centerY
         fsRow.spacing = 6
         let fsT1 = makeLabel("🙈 全屏或大窗口时隐藏", size: 10.5, weight: .semibold)
-        let fsT2 = makeLabel("前台窗口铺满屏幕时自动收起", size: 8.5, color: PanelTheme.subText)
+        let fsT2 = makeLabel("窗口铺满屏幕时自动收起", size: 8.5, color: PanelTheme.subText)
         let fsTextCol = NSStackView(views: [fsT1, fsT2])
         fsTextCol.orientation = .vertical
         fsTextCol.alignment = .leading
@@ -1207,8 +1090,34 @@ import SpriteKit
         fsRow.addArrangedSubview(fsTextCol)
         fsRow.addArrangedSubview(fsSp)
         fsRow.addArrangedSubview(fsSw)
-        garlandStack.addArrangedSubview(fsRow)
-        fsRow.widthAnchor.constraint(equalTo: garlandStack.widthAnchor, constant: -20).isActive = true
+        displayStack.addArrangedSubview(fsRow)
+        fsRow.widthAnchor.constraint(equalTo: displayStack.widthAnchor, constant: -20).isActive = true
+
+        // 多显示器下雪屏幕选择：主屏 / 副屏 / 全部（两块屏同时下雪更吃性能）
+        let scrRow = NSStackView()
+        scrRow.orientation = .horizontal
+        scrRow.spacing = 4
+        scrRow.alignment = .centerY
+        let scrLbl = makeLabel("🖥 下雪屏幕", size: 10.5, weight: .semibold)
+        scrLbl.setContentHuggingPriority(.required, for: .horizontal)
+        scrRow.addArrangedSubview(scrLbl)
+        let scrPillsRow = NSStackView()
+        scrPillsRow.orientation = .horizontal
+        scrPillsRow.distribution = .fillEqually
+        scrPillsRow.spacing = 4
+        snowScreenPills.removeAll()
+        for (idx, label) in ["主屏", "副屏", "全部"].enumerated() {
+            let p = PillButton(title: label, size: 9.5, weight: .medium,
+                               bg: NSColor(calibratedWhite: 1, alpha: 0.05),
+                               activeBg: PanelTheme.accentCyan.withAlphaComponent(0.45),
+                               radius: 7, height: 19)
+            p.onTap = { [weak self] in self?.selectSnowScreens(idx) }
+            scrPillsRow.addArrangedSubview(p)
+            snowScreenPills.append(p)
+        }
+        scrRow.addArrangedSubview(scrPillsRow)
+        displayStack.addArrangedSubview(scrRow)
+        scrRow.widthAnchor.constraint(equalTo: displayStack.widthAnchor, constant: -20).isActive = true
 
         // Dock 放大是否震落积雪与雪球开关（默认关闭，防止鼠标轻触 Dock 误震落雪球）
         let ddDockRow = NSStackView()
@@ -1231,11 +1140,11 @@ import SpriteKit
         ddDockRow.addArrangedSubview(ddCol)
         ddDockRow.addArrangedSubview(ddSp)
         ddDockRow.addArrangedSubview(ddSw)
-        garlandStack.addArrangedSubview(ddDockRow)
-        ddDockRow.widthAnchor.constraint(equalTo: garlandStack.widthAnchor, constant: -20).isActive = true
+        displayStack.addArrangedSubview(ddDockRow)
+        ddDockRow.widthAnchor.constraint(equalTo: displayStack.widthAnchor, constant: -20).isActive = true
 
-        rightCol.addArrangedSubview(garlandCard)
-        garlandCard.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
+        leftCol.addArrangedSubview(displayCard)
+        displayCard.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
         columns.addArrangedSubview(leftCol)
         columns.addArrangedSubview(rightCol)
@@ -1378,6 +1287,9 @@ import SpriteKit
         for (idx, pill) in treePlacementPills.enumerated() {
             pill.isSelectedState = (idx == Cfg.christmasTreePlacement)
         }
+        for (idx, pill) in snowScreenPills.enumerated() {
+            pill.isSelectedState = (idx == Cfg.snowScreens)
+        }
         buddySwitch?.isOn = Cfg.dockBuddyEnabled
         refreshBuddyUI()
         dockDropSwitch?.isOn = Cfg.dockHoverDropSnow
@@ -1453,7 +1365,7 @@ import SpriteKit
         let oldSpeed = Cfg.fallSpeed
         Cfg.targetFlakes = Int(round(v))
         snowfallBadge?.stringValue = " \(snowfallLabel(Cfg.targetFlakes)) "
-        scene.rescaleFlakeSpeeds(from: oldSpeed, to: Cfg.fallSpeed)
+        scenes.forEach { $0.rescaleFlakeSpeeds(from: oldSpeed, to: Cfg.fallSpeed) }
     }
 
     func applyFlakeSize(_ v: Double) {
@@ -1471,7 +1383,7 @@ import SpriteKit
     func applyDrift(_ v: Double) {
         Cfg.driftDepth = CGFloat(round(v))
         driftBadge?.stringValue = " \(Int(Cfg.driftDepth)) pt "
-        scene.syncDriftDepth()
+        scenes.forEach { $0.syncDriftDepth() }
     }
 
     func applyTwinkle(_ v: Double) {
@@ -1483,12 +1395,12 @@ import SpriteKit
         Cfg.plowSpeedScale = CGFloat(v)
         plowSpeedBadge?.stringValue = String(format: " %.1fx ", Cfg.plowSpeedScale)
         if Cfg.plowLivePreview && !scene.isPaused {
-            scene.updatePlowSpeedLive(spawnIfIdle: false)
+            scenes.forEach { $0.updatePlowSpeedLive(spawnIfIdle: false) }
             speedPreviewTimer?.invalidate()
             speedPreviewTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self = self, Cfg.plowLivePreview, !self.scene.isPaused else { return }
-                    self.scene.updatePlowSpeedLive(spawnIfIdle: true)
+                    self.scenes.forEach { $0.updatePlowSpeedLive(spawnIfIdle: true) }
                     self.refreshStatsLabels()
                 }
             }
@@ -1497,12 +1409,12 @@ import SpriteKit
 
     func addTreeNow() {
         guard !scene.isPaused else { return }
-        scene.addExtraTree()
+        scenes.forEach { $0.addExtraTree() }
         treeSwitch?.isOn = true
     }
 
     func clearTreesNow() {
-        scene.clearTreesOneByOne()
+        scenes.forEach { $0.clearTreesOneByOne() }
     }
 
     func toggleDockHoverDropSnow() {
@@ -1532,7 +1444,7 @@ import SpriteKit
         Cfg.plowStyle = max(0, min(3, idx))
         for (i, pill) in plowStylePills.enumerated() { pill.isSelectedState = (i == Cfg.plowStyle) }
         if Cfg.plowLivePreview && !scene.isPaused {
-            scene.previewPlowStyle()
+            scenes.forEach { $0.previewPlowStyle() }
             refreshStatsLabels()
         }
     }
@@ -1550,7 +1462,16 @@ import SpriteKit
     func toggleChristmasTrees() {
         Cfg.christmasTreesEnabled.toggle()
         treeSwitch?.isOn = Cfg.christmasTreesEnabled
-        scene.setChristmasTrees(Cfg.christmasTreesEnabled, placement: Cfg.christmasTreePlacement)
+        scenes.forEach { $0.setChristmasTrees(Cfg.christmasTreesEnabled, placement: Cfg.christmasTreePlacement) }
+    }
+
+    func selectSnowScreens(_ idx: Int) {
+        let next = max(0, min(2, idx))
+        for (i, pill) in snowScreenPills.enumerated() { pill.isSelectedState = (i == next) }
+        guard next != Cfg.snowScreens else { return }
+        Cfg.snowScreens = next
+        rebuildOverlays()
+        refreshStatusTitle()
     }
 
     func selectChristmasTreePlacement(_ idx: Int) {
@@ -1562,7 +1483,7 @@ import SpriteKit
         for (i, pill) in treePlacementPills.enumerated() {
             pill.isSelectedState = (i == Cfg.christmasTreePlacement)
         }
-        scene.setChristmasTrees(Cfg.christmasTreesEnabled, placement: Cfg.christmasTreePlacement)
+        scenes.forEach { $0.setChristmasTrees(Cfg.christmasTreesEnabled, placement: Cfg.christmasTreePlacement) }
     }
 
     func refreshBuddyUI() {
@@ -1587,7 +1508,7 @@ import SpriteKit
 
     func toggleDockBuddy() {
         Cfg.dockBuddyEnabled.toggle()
-        scene.setDockBuddyEnabled(Cfg.dockBuddyEnabled)
+        scenes.forEach { $0.setDockBuddyEnabled(Cfg.dockBuddyEnabled) }
         refreshBuddyUI()
     }
 
@@ -1602,7 +1523,7 @@ import SpriteKit
     func toggleGarlands() {
         Cfg.garlandsEnabled.toggle()
         garlandSwitch?.isOn = Cfg.garlandsEnabled
-        scene.rebuildGarlands()
+        scenes.forEach { $0.rebuildGarlands() }
     }
 
     func selectGarlandPreset(_ idx: Int) {
@@ -1612,18 +1533,18 @@ import SpriteKit
             garlandSwitch?.isOn = true
         }
         for (i, pill) in presetPills.enumerated() { pill.isSelectedState = (i == idx) }
-        scene.rebuildGarlands()
+        scenes.forEach { $0.rebuildGarlands() }
     }
 
     func toggleSnowOnWindows() {
         let next = !Cfg.snowOnWindows
-        scene.setSnowOnWindows(next)
+        scenes.forEach { $0.setSnowOnWindows(next) }
         winToggle?.isOn = next
     }
 
     func toggleSnowOnDock() {
         let next = !Cfg.snowOnDock
-        scene.setSnowOnDock(next)
+        scenes.forEach { $0.setSnowOnDock(next) }
         dockToggle?.isOn = next
         refreshSettingsView()
     }
@@ -1640,18 +1561,18 @@ import SpriteKit
 
     func buildSnowmanNow() {
         guard !scene.isPaused else { return }
-        scene.buildRandomSnowman()
+        scenes.forEach { $0.buildRandomSnowman() }
         refreshStatsLabels()
     }
 
     func shakeItOffNow() {
         guard !scene.isPaused else { return }
-        scene.shakeItOff()
+        scenes.forEach { $0.shakeItOff() }
     }
 
     func snowBurstNow() {
         guard !scene.isPaused else { return }
-        scene.snowBurst()
+        scenes.forEach { $0.snowBurst() }
     }
 
     func selectSweepInterval(_ idx: Int) {
@@ -1669,15 +1590,17 @@ import SpriteKit
     func toggleHideInFullscreen() {
         Cfg.hideInFullscreen.toggle()
         fullscreenSwitch?.isOn = Cfg.hideInFullscreen
-        applyFullscreenCollectionBehavior()
-        if window.isVisible { orderOverlayFrontOnActiveSpace() }
-        handleFullscreenState(scene.hasFullscreenApp, immediate: true)
+        for o in overlays {
+            o.applyCollectionBehavior()
+            if o.window.isVisible { o.orderFrontOnActiveSpace() }
+            o.evaluate(o.scene.hasFullscreenApp, immediate: true)
+        }
     }
 
     func toggleSaveBattery() {
         Cfg.saveBattery.toggle()
         batteryPill?.isSelectedState = Cfg.saveBattery
-        (window.contentView as? SKView)?.preferredFramesPerSecond = targetFrameRate()
+        overlays.forEach { $0.view?.preferredFramesPerSecond = targetFrameRate() }
     }
 
     @objc func quitApp() {
@@ -1708,30 +1631,32 @@ import SpriteKit
         let generation = pauseGeneration
         if !scene.isPaused && !stopRequested {
             stopRequested = true
-            scene.snowfallEnabled = false
-            scene.clearAll()
-            (window.contentView as? SKView)?.isPaused = false
+            for o in overlays {
+                o.scene.snowfallEnabled = false
+                o.scene.clearAll()
+                o.view?.isPaused = false
+            }
             refreshStatusTitle()
             refreshSettingsView()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self = self,
                       self.pauseGeneration == generation,
                       self.stopRequested else { return }
-                self.scene.clearAll()
-                self.scene.isPaused = true
-                (self.window.contentView as? SKView)?.isPaused = true
-                self.window.orderOut(nil)
+                for o in self.overlays {
+                    o.scene.clearAll()
+                    o.scene.isPaused = true
+                    o.view?.isPaused = true
+                    o.window.orderOut(nil)
+                }
             }
         } else {
             stopRequested = false
-            hiddenForFullscreen = false
-            showPendingSince = nil
-            window.alphaValue = 1
-            scene.clearAll()
-            scene.snowfallEnabled = true
-            scene.isPaused = false
-            (window.contentView as? SKView)?.isPaused = false
-            orderOverlayFrontOnActiveSpace()
+            for o in overlays {
+                o.scene.clearAll()
+                o.scene.snowfallEnabled = true
+                o.scene.isPaused = false
+                o.resetAndShow()
+            }
             refreshStatusTitle()
             refreshSettingsView()
         }
@@ -1739,18 +1664,18 @@ import SpriteKit
 
     @objc func sweepNow() {
         guard !scene.isPaused, !scene.cleanupActive else { return }
-        scene.startCleanup(force: true)
+        scenes.forEach { $0.startCleanup(force: true) }
         refreshStatsLabels()
     }
 
     @objc func flyNow() {
         guard !scene.isPaused else { return }
-        scene.startReindeer()
+        scenes.forEach { $0.startReindeer() }
     }
 
     @objc func summonSantaNow() {
         guard !scene.isPaused else { return }
-        scene.startReindeer(forceWithSanta: true)
+        scenes.forEach { $0.startReindeer(forceWithSanta: true) }
     }
 
     @objc func toggleJingle() {
@@ -1759,8 +1684,12 @@ import SpriteKit
     }
 
     @objc func screensChanged() {
-        guard let screen = NSScreen.screens.first else { return }
-        window.setFrame(screen.frame, display: true)
-        (window.contentView as? SKView)?.preferredFramesPerSecond = targetFrameRate()
+        let screens = targetScreens()
+        guard !screens.isEmpty else { return }
+        if screens.count != overlays.count {
+            rebuildOverlays()
+        } else {
+            for (o, screen) in zip(overlays, screens) { o.move(to: screen, frameRate: targetFrameRate()) }
+        }
     }
 }
